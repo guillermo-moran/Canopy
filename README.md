@@ -51,3 +51,18 @@ See the [VM API guide](docs/virtual-machines.md) for Linux boot and device integ
 ## Optional graphics
 
 Software rendering works without additional frameworks. To stage the optional VirGL renderer run `sh scripts/graphics/build-renderer-dependencies.sh iphoneos` from Canopy. Other destinations are `iphonesimulator` and `macosx`. Use `scripts/graphics/embed-renderer-frameworks.sh` from an Xcode build phase when your guest supports VirGL. Both scripts use `.build/graphics` by default and accept an absolute `CANOPY_GRAPHICS_DIR` override for host-managed staging. The embed phase copies the frameworks and upstream notices into the app.
+
+## License
+
+Canopy is licensed under the [GNU General Public License](LICENSE), version 2
+or (at your option) any later version. This covers Canopy’s source code,
+tests, build scripts and documentation.
+
+Canopy is distributed without any warranty, including the implied warranties
+of merchantability or fitness for a particular purpose.
+
+[Pinecone64](https://github.com/guillermo-moran/Pinecone64#license) also uses
+GPL-2.0-or-later. Optional third-party graphics dependencies retain their own
+licenses and notices.
+
+`SPDX-License-Identifier: GPL-2.0-or-later`
