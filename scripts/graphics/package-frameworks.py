@@ -30,7 +30,14 @@ for name, library in libraries.items():
     shutil.copyfile(prefix / "lib" / library, binary)
     binary.chmod(0o755)
     dependencies = subprocess.check_output(["otool", "-L", str(binary)], text=True).splitlines()[1:]
-    subprocess.run(["install_name_tool", "-id", f"@rpath/{name}.framework/{name}", str(binary)], check=True)
+    install_name = f"@rpath/{name}.framework/{name}"
+    if platform == "iphoneos" and name in ("GLESv2", "EGL"):
+        # Rewriting the ID after linking cannot repair the system-library layout.
+        linked_id = subprocess.check_output(["otool", "-D", str(binary)], text=True).splitlines()[-1]
+        if linked_id != install_name:
+            raise SystemExit(f"Rebuild ANGLE with install name {install_name}, got {linked_id}")
+    else:
+        subprocess.run(["install_name_tool", "-id", install_name, str(binary)], check=True)
     for line in dependencies:
         dependency = line.strip().split(" (", 1)[0]
         for target, filename in libraries.items():
