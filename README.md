@@ -52,6 +52,8 @@ See the [VM API guide](docs/virtual-machines.md) for Linux boot and device integ
 
 Software rendering works without additional frameworks. To stage the optional VirGL renderer run `sh scripts/graphics/build-renderer-dependencies.sh iphoneos` from Canopy. Other destinations are `iphonesimulator` and `macosx`. Use `scripts/graphics/embed-renderer-frameworks.sh` from an Xcode build phase when your guest supports VirGL. Both scripts use `.build/graphics` by default and accept an absolute `CANOPY_GRAPHICS_DIR` override for host-managed staging. The embed phase copies the frameworks and upstream notices into the app.
 
+For an iOS archive, rebuild older graphics caches once with the command above, using the same `CANOPY_GRAPHICS_DIR` as the app. ANGLE must link directly with app-local framework install names. Renaming the libraries after linking can leave a system-library layout that App Store Connect rejects with “Mismatched Encryption Extents”. Create a fresh archive after rebuilding.
+
 ## License
 
 Canopy is licensed under the [GNU General Public License](LICENSE), version 2

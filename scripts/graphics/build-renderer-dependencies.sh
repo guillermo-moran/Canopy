@@ -37,10 +37,17 @@ fetch libepoxy https://github.com/utmapp/libepoxy.git bf98587477fe68d07b93319ece
 fetch virglrenderer https://github.com/utmapp/virglrenderer.git 71a67414013f120c158729da7f56f29b55bf4f6c
 python3 "$root/scripts/graphics/patch-loader-paths.py" "$sources"
 angle="$sources/WebKit/Source/ThirdParty/ANGLE"
+# WebKit normally links ANGLE into the system shared cache. On iOS that
+# layout can put __oslogstring inside the encryption range. Set the final
+# install names at link time, before ld chooses the segment layout.
+set --
+if test "$platform" = iphoneos; then
+    set -- 'LD_DYLIB_INSTALL_NAME=@rpath/$(PRODUCT_NAME).framework/$(PRODUCT_NAME)'
+fi
 xcodebuild -project "$angle/ANGLE.xcodeproj" -scheme ANGLE -configuration Release \
     -sdk "$platform" -arch arm64 -derivedDataPath "$base/angle-$platform" \
     CODE_SIGNING_ALLOWED=NO GCC_TREAT_WARNINGS_AS_ERRORS=NO "$minimum" \
-    ANGLE_ALLOWABLE_CLIENTS= WK_LIBCPP_ASSERTIONS_CFLAGS= build
+    ANGLE_ALLOWABLE_CLIENTS= WK_LIBCPP_ASSERTIONS_CFLAGS= "$@" build
 case "$platform" in
     macosx) configuration=Release ;;
     *) configuration=Release-$platform ;;
