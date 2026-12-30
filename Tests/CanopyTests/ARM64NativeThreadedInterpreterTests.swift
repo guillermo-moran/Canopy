@@ -6467,9 +6467,25 @@ final class ARM64NativeThreadedInterpreterTests: XCTestCase {
         )
 
         XCTAssertEqual(result.steps, 48)
-        XCTAssertGreaterThan(result.direct_link_hits, result.direct_link_misses)
-        XCTAssertGreaterThanOrEqual(result.direct_link_hits, 7)
+        XCTAssertEqual(result.blocks, 32)
+        XCTAssertEqual(avz_native_execution_context_pc(execution), 0x8000)
+        // A cached trace can serve a branch before the direct-link lookup.
+        // Check reuse across both paths, then verify both successor slots.
+        XCTAssertGreaterThanOrEqual(result.direct_link_hits + result.superblock_hits, 7)
         XCTAssertEqual(result.direct_link_misses, 3)
+
+        key.pc = 0x8000
+        let source = try XCTUnwrap(avz_native_block_cache_get_or_decode(
+            cache, &key, nativeBlockFetch, Unmanaged.passUnretained(fetch).toOpaque(), nil, nil
+        ))
+        let serial = avz_native_decoded_block_serial(cache, source)
+        for pc: UInt64 in [0x8004, 0x8010] {
+            key.pc = pc
+            let target = try XCTUnwrap(avz_native_decoded_block_find_successor(
+                cache, source, serial, &key, nil
+            ))
+            XCTAssertEqual(avz_native_decoded_block_pc(target), pc)
+        }
     }
 
     func testSuperblockCacheRetainsFourCollidingTraceKeys() throws {
