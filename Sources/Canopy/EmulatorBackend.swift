@@ -2965,6 +2965,10 @@ public final class SoftwareARM64Backend: VirtualMachineBackend {
             fastMemoryContext,
             &architecturalState
         )
+        // Keep the native Linux zero-fill loop in sync with the scalar DC ZVA callback.
+        avz_native_memory_fast_path_set_dc_zva(
+            fastMemoryContext, vm.systemRegisters.rawValue(for: ARM64SystemRegister.dczidEL0)
+        )
         defer {
             recordNativeMemoryStatistics(memorySession.takeStatisticsDelta())
             avz_native_memory_fast_path_get_thread_registers(
