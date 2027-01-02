@@ -17,6 +17,8 @@ typedef enum { m68_limit, m68_unsupported, m68_halted, m68_storage_error } m68_s
 typedef struct {
     uint32_t boundaries;
     m68_stop stop;
+    // For m68_storage_error, detail is the host errno for a failed file
+    // transfer or zero for a rejected guest request or mapping.
     uint32_t pc, detail;
 } m68_result;
 typedef struct {
@@ -150,6 +152,13 @@ bool m68_load_image(m68_machine *machine, const uint8_t *image, size_t image_siz
 bool m68_load_os(m68_machine *machine, const uint8_t *kernel, size_t kernel_size,
                  const uint8_t *tree, size_t tree_size, const uint8_t *disk,
                  size_t disk_size, char *error, size_t capacity);
+
+/* Optional 4A102 graphics console. The loader copies one 320 x 480 BGRA
+ * screen into guest VRAM. NULL with zero length retains the text console. */
+bool m68_load_os_with_screen(m68_machine *machine, const uint8_t *kernel, size_t kernel_size,
+                             const uint8_t *tree, size_t tree_size, const uint8_t *disk,
+                             size_t disk_size, const uint8_t *bgra, size_t bgra_size,
+                             char *error, size_t capacity);
 
 /* Exception entry can consume one boundary without retiring an instruction.
  * A zero budget is side-effect free. WFI advances idle time on the board. */

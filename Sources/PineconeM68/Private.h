@@ -9,7 +9,8 @@ typedef struct {
     uint64_t host_ns, guest_ticks, boundaries, fraction, waits;
     int64_t debt;
     uint32_t pending;
-    bool active;
+    uint64_t move_update;
+    bool active, moved;
 } m68_clock;
 
 typedef struct {
@@ -24,6 +25,7 @@ typedef struct {
 typedef struct {
     s5l8900_t board;
     pc32_engine *engine;
+    const uint8_t *read_ram; // Certified DRAM aperture, valid only while the RAM cache is enabled.
     struct m68_scanout *scanout;
     m68_raster_fn raster;
     void *raster_context;

@@ -19,6 +19,7 @@ typedef struct {
 } raw114;
 typedef struct disk114 {
     int fd;
+    int io_error;
     bool dirty;
     raw114 raw[raw_slots];
 } disk114;
@@ -33,10 +34,14 @@ static void disk_put(uint8_t *b, uint32_t x) {
     b[3] = x;
 }
 static bool disk_io(int fd, uint64_t off, uint8_t *dest, const uint8_t *src, size_t n) {
-    if ((dest == NULL) == (src == NULL) || off > DISK114_BYTES || n > DISK114_BYTES - off) return false;
+    if ((dest == NULL) == (src == NULL) || off > DISK114_BYTES || n > DISK114_BYTES - off) {
+        errno = EINVAL;
+        return false;
+    }
     while (n) {
         ssize_t r = dest ? pread(fd, dest, n, (off_t)off) : pwrite(fd, src, n, (off_t)off);
         if (r < 0 && errno == EINTR) continue;
+        if (r == 0) errno = EIO;
         if (r <= 0) return false;
         if (dest)
             dest += r;
@@ -46,6 +51,14 @@ static bool disk_io(int fd, uint64_t off, uint8_t *dest, const uint8_t *src, siz
         off += r;
     }
     return true;
+}
+
+// Only a failed backing-file transfer supplies a host errno. Guest mapping
+// and request validation errors must not inherit unrelated filesystem errors.
+static bool disk_transfer(disk114 *v, uint64_t off, uint8_t *dest, const uint8_t *src, size_t n) {
+    if (disk_io(v->fd, off, dest, src, n)) return true;
+    v->io_error = errno;
+    return false;
 }
 
 static bool disk114_header(const uint8_t *vh, size_t bytes) {
@@ -208,7 +221,7 @@ static bool disk_move(m68_instance *i, uint32_t va, uint64_t offset, uint32_t si
         if (n > left) n = left;
         if (!disk_map(i, cursor, read, &pa) || !in_ram(&i->board, pa, n)) return false;
         uint8_t *ptr = i->board.ram + (pa - i->board.ram_base);
-        if (!disk_io(v->fd, offset, read ? ptr : NULL, read ? NULL : ptr, n)) return false;
+        if (!disk_transfer(v, offset, read ? ptr : NULL, read ? NULL : ptr, n)) return false;
         if (read && i->video) video_metadata(i->video, v->fd, offset, ptr, n);
         if (read) ram_written(i, ptr, n);
         left -= n;
@@ -229,6 +242,12 @@ static bool disk_raw(m68_instance *i, bool returning) {
     disk114 *v = i->volume;
     if (!disk_word(i, uio + 8, &lo) || !disk_word(i, uio + 12, &hi)) return false;
     uint64_t pos = ((uint64_t)hi << 32) | lo;
+    // One stack frame can have only one uiomove in flight. Never pair a
+    // later write with stale staging bytes, even if a free slot comes first.
+    if (!returning) {
+        for (unsigned n = 0; n < raw_slots; ++n)
+            if (v->raw[n].sp == sp && v->raw[n].uio == uio) return false;
+    }
     for (unsigned n = 0; n < raw_slots; ++n) {
         raw114 *op = &v->raw[n];
         uint8_t *buf = i->board.ram + (i->staging_pa - i->board.ram_base) + n * raw_limit;
@@ -237,7 +256,7 @@ static bool disk_raw(m68_instance *i, bool returning) {
             op->sp = 0;
             if (r[0] || !op->write) return true;
             if (pos < op->offset || pos - op->offset > op->size ||
-                !disk_io(v->fd, op->offset, NULL, buf, pos - op->offset))
+                !disk_transfer(v, op->offset, NULL, buf, pos - op->offset))
                 return false;
             v->dirty = true;
             return true;
@@ -252,7 +271,7 @@ static bool disk_raw(m68_instance *i, bool returning) {
         uint32_t size = r[0];
         if (size > raw_limit || pos > DISK114_BYTES || size > DISK114_BYTES - pos) break;
         if (!rw && size) {
-            if (!disk_io(v->fd, pos, buf, NULL, size)) return false;
+            if (!disk_transfer(v, pos, buf, NULL, size)) return false;
             ram_written(i, buf, size);
         }
         *op = (raw114){sp, uio, size, pos, rw != 0};
@@ -275,12 +294,17 @@ static bool disk_raw(m68_instance *i, bool returning) {
 static bool disk_service(m68_instance *i) {
     arm_cpu_t *cpu = &i->board.cpu;
     uint32_t *r = cpu->r, pc = r[15];
-    // All six sites follow a call and are visible at a CPU block boundary.
-    // Only access the md0 driver in Thumb supervisor mode.
     if (pc != 0xc006aa84 && pc != 0xc006aad4 && pc != 0xc006ad3e && pc != 0xc006ad78 &&
         pc != 0xc006a9ea && pc != 0xc006a9f6)
         return true;
-    if ((cpu->cpsr & 0x3fu) != 0x33) return true;
+    // Each site follows a Thumb call. A decoded POP to its return PC can
+    // train a direct link that skips the board on later visits. Discard
+    // that incoming edge before executing or redirecting the continuation.
+    // The disk is attached before the first instruction, so no previously
+    // trained link can enter any of these six sites.
+    pc32_begin_slice(i->engine);
+    if ((cpu->cpsr & 0x3fu) != 0x33) return true; // Thumb supervisor only
+    i->volume->io_error = 0;
     pc32_system_info info = pc32_system_status(i->engine);
     cpu->cp15.sctlr = info.sctlr;
     cpu->cp15.ttbr0 = info.ttbr0;

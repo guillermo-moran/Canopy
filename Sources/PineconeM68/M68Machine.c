@@ -32,25 +32,33 @@ static bool can_access(void *ctx, uint32_t pa, unsigned width, pc32_bus_access a
 
 static void clock_drain(m68_instance *i);
 
-static uint32_t read_bus(void *ctx, uint32_t pa, unsigned width, pc32_bus_access access) {
-    m68_instance *i = ctx;
-    arm_bus_t *bus = &i->board.bus;
-    if (i->video && video_mmio(pa)) return video_read(i,pa,width);
-    if (i->camera && camera_mmio(pa)) return camera_read(i, pa, width);
+static inline void count_read(m68_instance *i, pc32_bus_access access) {
     if (access == pc32_bus_fetch) ++i->fetches;
     else if (access == pc32_bus_table) ++i->walks;
     else ++i->loads;
-    if (i->clock.active && bus->host_ram) {
-        const uint8_t *p = bus->host_ram(bus->ctx, pa, width);
-        if (p) {
-            uint32_t value;
-            if (width == 4) memcpy(&value, p, 4);
-            else if (width == 2) { uint16_t h; memcpy(&h, p, 2); value = h; }
-            else value = *p;
-            return value;
-        }
-    }
+}
+
+// A device sees all preceding CPU time. Only the board's MMIO logger
+// needs a live TTBR0 here. The md0 adapter snapshots its own MMU state.
+static inline void prepare_device_access(m68_instance *i) {
     if (i->clock.pending) clock_drain(i);
+    if (i->board.mmio_watch_page) i->board.cpu.cp15.ttbr0 = pc32_ttbr0(i->engine);
+}
+
+static uint32_t read_bus(void *ctx, uint32_t pa, unsigned width, pc32_bus_access access) {
+    m68_instance *i = ctx;
+    arm_bus_t *bus = &i->board.bus;
+    if (i->read_ram && in_ram(&i->board, pa, width)) {
+        const uint8_t *p = i->read_ram + (pa - i->board.ram_base);
+        count_read(i, access);
+        if (width == 4) { uint32_t w; memcpy(&w, p, 4); return w; }
+        if (width == 2) { uint16_t h; memcpy(&h, p, 2); return h; }
+        return *p;
+    }
+    prepare_device_access(i);
+    if (i->video && video_mmio(pa)) return video_read(i, pa, width);
+    if (i->camera && camera_mmio(pa)) return camera_read(i, pa, width);
+    count_read(i, access);
     uint32_t value = width == 1 ? bus->read8(bus->ctx, pa) :
                      width == 2 ? bus->read16(bus->ctx, pa) : bus->read32(bus->ctx, pa);
 #ifdef M68_PROFILE
@@ -69,20 +77,12 @@ static uint32_t read_bus(void *ctx, uint32_t pa, unsigned width, pc32_bus_access
 static void write_bus(void *ctx, uint32_t pa, unsigned width, uint32_t value) {
     m68_instance *i = ctx;
     arm_bus_t *bus = &i->board.bus;
-    if (i->video && video_mmio(pa)) { video_write(i,pa,width,value); return; }
-    if (i->camera && camera_mmio(pa)) {
-        camera_write(i, pa, width, value);
-        return;
-    }
-    ++i->stores;
-#ifdef M68_PROFILE
-    if (i->profile && !in_ram(&i->board, pa, width)) ++i->profile->deviceAccesses;
-#endif
     // Use the board's separate store grant. Preserve every post-write
     // invalidation (including the display) and keep MMIO on the bus.
-    if (i->clock.active && bus->host_ram_write) {
+    if (bus->host_ram_write) {
         uint8_t *p = bus->host_ram_write(bus->ctx, pa, width);
         if (p) {
+            ++i->stores;
             if (width == 4) memcpy(p, &value, 4);
             else if (width == 2) { uint16_t h = (uint16_t)value; memcpy(p, &h, 2); }
             else *p = (uint8_t)value;
@@ -90,7 +90,13 @@ static void write_bus(void *ctx, uint32_t pa, unsigned width, uint32_t value) {
             return;
         }
     }
-    if (i->clock.pending) clock_drain(i);
+    prepare_device_access(i);
+    if (i->video && video_mmio(pa)) { video_write(i, pa, width, value); return; }
+    if (i->camera && camera_mmio(pa)) { camera_write(i, pa, width, value); return; }
+    ++i->stores;
+#ifdef M68_PROFILE
+    if (i->profile && !in_ram(&i->board, pa, width)) ++i->profile->deviceAccesses;
+#endif
     if (width == 1) bus->write8(bus->ctx, pa, (uint8_t)value);
     else if (width == 2) bus->write16(bus->ctx, pa, (uint16_t)value);
     else bus->write32(bus->ctx, pa, value);
@@ -102,8 +108,8 @@ static void write_bus(void *ctx, uint32_t pa, unsigned width, uint32_t value) {
 static bool wait_board(void *ctx) {
     m68_instance *i = ctx;
     ++i->waits;
+    clock_drain(i);
     if (i->clock.active) {
-        clock_drain(i);
         return clock_wait(i);
     }
 #ifdef M68_PROFILE
@@ -212,7 +218,12 @@ m68_aot_stats m68_aot_status(const m68_machine *machine) {
 
 static bool cache_ram(m68_instance *i, bool enable) {
     if (!i->engine) return !enable;
-    if (!enable) return pc32_set_ram_window(i->engine, 0, NULL, 0);
+    if (!enable) {
+        if (!pc32_set_ram_window(i->engine, 0, NULL, 0)) return false;
+        i->read_ram = NULL;
+        s5l8900_set_direct_ram_writes(&i->board, false);
+        return true;
+    }
 #ifdef M68_PROFILE
     return false; // capture and profiling need every instruction fetch
 #else
@@ -225,6 +236,8 @@ static bool cache_ram(m68_instance *i, bool enable) {
     // M68 DRAM writes and MBX DMA publish through ram_written. No MMIO
     // address is part of this aperture. Board writes still use write_bus.
     pc32_set_tracked_ram(i->engine, true);
+    i->read_ram = ram;
+    s5l8900_set_direct_ram_writes(m, true);
     return true;
 #endif
 }
@@ -463,7 +476,8 @@ bool m68_set_entry(m68_machine *machine, uint32_t pc, uint32_t r0) {
 
 static bool load(m68_machine *machine, const uint8_t *image, size_t image_size,
                  const uint8_t *tree, size_t tree_size, const uint8_t *disk,
-                 size_t disk_size, char *error, size_t capacity) {
+                 size_t disk_size, const uint8_t *bgra, size_t bgra_size,
+                 char *error, size_t capacity) {
     s5l8900_t *m = &machine->active->board;
     const s5l_board_t *board = s5l_board_find("m68");
     if (m->cpu.cycles || !image || !image_size) {
@@ -475,17 +489,29 @@ static bool load(m68_machine *machine, const uint8_t *image, size_t image_size,
     // board boots exclusively from md0. Only change the loaded tree.
     static const char *const ramdisk_only[] = { "arm-io/flash-controller0" };
     bool os114 = machine->os_114 && disk;
+    if (bgra ? (!os114 || bgra_size != (size_t)board->lcd_width * board->lcd_height * 4u)
+             : bgra_size != 0) {
+        if (error && capacity) snprintf(error, capacity, "Expected a 320 x 480 BGRA boot screen for 4A102");
+        return false;
+    }
     s5l_os1_request_t req = {
         .unmatch = os114 ? ramdisk_only : NULL, .unmatch_count = os114 ? 1u : 0u,
         .kernel = image, .kernel_size = image_size,
         .devicetree = tree, .devicetree_size = tree_size,
         .ramdisk = disk, .ramdisk_size = disk_size, .debug_enabled = disk != NULL,
-        .cmdline = disk ? "debug=0x8 serial=3 rd=md0 -v" : NULL,
+        // Keep UART0 live for diagnostics and boot milestones in either mode.
+        .cmdline = bgra ? "debug=0x8 serial=3 rd=md0" : (disk ? "debug=0x8 serial=3 rd=md0 -v" : NULL),
+        .v_display = bgra ? 1u : 0u,
         .framebuffer = true, .fb_width = board->lcd_width, .fb_height = board->lcd_height
     };
     s5l_os1_result_t result = {0};
     if (!s5l_os1_boot(m, &req, &result)) {
         if (error && capacity) snprintf(error, capacity, "%s", result.detail);
+        return false;
+    }
+    if (bgra && (bgra_size > result.vram_bytes ||
+                 !m68_load_ram(machine, result.framebuffer_pa, bgra, bgra_size))) {
+        if (error && capacity) snprintf(error, capacity, "Cannot initialize boot framebuffer");
         return false;
     }
     if (os114) {
@@ -505,18 +531,26 @@ static bool load(m68_machine *machine, const uint8_t *image, size_t image_size,
 
 bool m68_load_image(m68_machine *machine, const uint8_t *image, size_t image_size,
                     const uint8_t *tree, size_t tree_size, char *error, size_t capacity) {
-    return load(machine, image, image_size, tree, tree_size, NULL, 0, error, capacity);
+    return load(machine, image, image_size, tree, tree_size, NULL, 0, NULL, 0, error, capacity);
 }
 
 bool m68_load_os(m68_machine *machine, const uint8_t *kernel, size_t kernel_size,
                  const uint8_t *tree, size_t tree_size, const uint8_t *disk,
                  size_t disk_size, char *error, size_t capacity) {
+    return m68_load_os_with_screen(machine, kernel, kernel_size, tree, tree_size, disk,
+                                   disk_size, NULL, 0, error, capacity);
+}
+
+bool m68_load_os_with_screen(m68_machine *machine, const uint8_t *kernel, size_t kernel_size,
+                             const uint8_t *tree, size_t tree_size, const uint8_t *disk,
+                             size_t disk_size, const uint8_t *bgra, size_t bgra_size,
+                             char *error, size_t capacity) {
     if (!machine || !disk || !disk_size ||
         (machine->ram_size != (256u << 20) && machine->ram_size != (m68_network_ram_mib << 20))) {
         if (error && capacity) snprintf(error, capacity, "Need OS profile and nonempty working ramdisk");
         return false;
     }
-    return load(machine, kernel, kernel_size, tree, tree_size, disk, disk_size, error, capacity);
+    return load(machine, kernel, kernel_size, tree, tree_size, disk, disk_size, bgra, bgra_size, error, capacity);
 }
 
 m68_result m68_run(m68_machine *machine, uint32_t max_boundaries) {
@@ -559,17 +593,20 @@ m68_result m68_slice(m68_machine *machine, uint32_t max_boundaries, bool *waited
             // Its embedded decoder never runs while Pinecone32 is attached.
             if (i->volume && (cpu->r[15] >> 12) == 0xc006a && !disk_service(i)) {
                 out.stop = m68_storage_error;
+                out.detail = (uint32_t)i->volume->io_error;
                 break;
             }
-            pc32_set_interrupts(i->engine, cpu->irq_line, cpu->fiq_line);
             ++cpu->cycles; // the board exposes the current boundary during MMIO
 #ifdef M68_PROFILE
             struct m6_probe *p = i->profile;
             uint64_t start = p && !--p->countdown ? mach_absolute_time() : 0;
 #endif
             if (!window) {
+                // Any change in the board's interrupt levels ends the window.
+                pc32_set_interrupts(i->engine, cpu->irq_line, cpu->fiq_line);
                 uint32_t remaining = max_boundaries - out.boundaries;
-                if (blocks && i->clock.active && settled(m)) window = clock_allowance(m, remaining);
+                if (blocks && (machine->os_114 || i->clock.active) && settled(m))
+                    window = clock_allowance(m, remaining);
                 defer_ticks = window != 0;
                 if (!window) window = blocks ? allowance(m, remaining) : 1;
             }
@@ -588,8 +625,6 @@ m68_result m68_slice(m68_machine *machine, uint32_t max_boundaries, bool *waited
             }
             cpu->r[15] = r.pc;
             cpu->cpsr = r.cpsr;
-            // Device diagnostics use the current translation table base.
-            cpu->cp15.ttbr0 = pc32_ttbr0(i->engine);
             // An interrupt/abort entry costs one board boundary. Any WFI idle
             // interval was already advanced by the board's wait callback.
             if (r.steps > 1) {
@@ -629,6 +664,7 @@ m68_result m68_slice(m68_machine *machine, uint32_t max_boundaries, bool *waited
     // The upstream run loop services its own cable. Pinecone32 owns the
     // corresponding safe handoff after an entire serialized CPU slice.
     if (i->engine && i->link && out.boundaries) uart4_service(i, out.boundaries);
+    if (i->engine && out.boundaries) cpu->cp15.ttbr0 = pc32_ttbr0(i->engine);
     out.pc = cpu->r[15];
     return out;
 }
@@ -731,13 +767,20 @@ m68_input_result m68_touch(m68_machine *machine, const m68_point *points, unsign
     // guest is servicing the previous report. Press, lift and contact-set
     // changes bypass this limit.
     const s5l_mtz1_t *z = &m->mtz1;
-    if (machine->active->clock.active && count && count == z->held_n &&
-        z->uptime_ms - z->frame_ms < interactive_move_ms) {
+    m68_clock *clock = &machine->active->clock;
+    bool move = false;
+    if (clock->active && count && count == z->held_n) {
         unsigned held = 0;
         for (unsigned n = 0; n < count; ++n) held |= 1u << z->held[n].id;
-        if (held == ids) return m68_busy;
+        move = held == ids;
+        bool waiting = clock->moved && clock->move_update == m->clcd.updates;
+        uint32_t interval = waiting ? held_move_ms : interactive_move_ms;
+        if (move && z->uptime_ms - z->frame_ms < interval) return m68_busy;
     }
-    return s5l8900_set_touch(m, count ? active : NULL, count) ? m68_delivered : m68_busy;
+    if (!s5l8900_set_touch(m, count ? active : NULL, count)) return m68_busy;
+    clock->moved = move;
+    clock->move_update = m->clcd.updates;
+    return m68_delivered;
 }
 
 bool m68_capture(m68_machine *machine, uint8_t *rgb, size_t capacity,

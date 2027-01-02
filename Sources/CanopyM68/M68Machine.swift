@@ -67,6 +67,18 @@ public final class M68Machine {
     /// The board duplicates the descriptor. Discard or reset after a failed load.
     public func load(kernel: Data, deviceTree: Data, ramdisk: Data? = nil,
                      storage: FileHandle? = nil) throws {
+        try load(kernel: kernel, deviceTree: deviceTree, ramdisk: ramdisk, storage: storage, bootScreenBGRA: nil)
+    }
+
+    /// A 320 × 480 BGRA image selects graphics mode on 4A102. It is copied to
+    /// the initial LCD framebuffer. Serial output stays available in both modes.
+    public func load(kernel: Data, deviceTree: Data, ramdisk: Data?, storage: FileHandle? = nil,
+                     bootScreenBGRA: Data?) throws {
+        if let bootScreenBGRA {
+            guard profile == .os114, ramdisk != nil, bootScreenBGRA.count == 320 * 480 * 4 else {
+                throw Failure.invalidImage("Expected a 320 × 480 BGRA boot screen for 4A102.")
+            }
+        }
         if storage != nil {
             guard profile == .os114, backend == m68_pinecone32,
                   let ramdisk, ramdisk.count >= Int(m68_storage_staging),
@@ -85,8 +97,14 @@ public final class M68Machine {
                 }
                 return ramdisk.withUnsafeBytes { (disk: UnsafeRawBufferPointer) in
                     let size = storage == nil ? disk.count : Int(m68_storage_staging)
-                    return m68_load_os(unsafeHandle, k, image.count, dt, tree.count,
-                                       disk.bindMemory(to: UInt8.self).baseAddress, size, &error, 256)
+                    let bytes = disk.bindMemory(to: UInt8.self).baseAddress
+                    guard let bootScreenBGRA else {
+                        return m68_load_os(unsafeHandle, k, image.count, dt, tree.count, bytes, size, &error, 256)
+                    }
+                    return bootScreenBGRA.withUnsafeBytes { (screen: UnsafeRawBufferPointer) in
+                        m68_load_os_with_screen(unsafeHandle, k, image.count, dt, tree.count, bytes, size,
+                                                screen.bindMemory(to: UInt8.self).baseAddress, screen.count, &error, 256)
+                    }
                 }
             }
         }

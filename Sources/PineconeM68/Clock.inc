@@ -1,9 +1,10 @@
 // Host-controlled clock for interactive M68 sessions only. The deterministic
 // instruction clock is always in charge within a slice. Between slices we
 // advance devices toward monotonic time, never advancing CPU retirement.
-// Leave about one new motion report per 30 Hz frame. Repeated
-// unchanged contacts can follow once another hardware scan has elapsed.
-enum { clock_slice_ticks = S5L8900_TB_HZ / 125, interactive_move_ms = 32 };
+// Offer a new position every 16 ms while the guest is drawing. When
+// behind, give it up to 32 ms to process the last move. The bound also
+// keeps drags working in apps that draw directly to framebuffer memory.
+enum { clock_slice_ticks = S5L8900_TB_HZ / 125, interactive_move_ms = 16, held_move_ms = 32 };
 
 static s5l_wake_kind_t clock_wake(const s5l8900_t *m, uint32_t *ticks) {
     const s5l_wake_source_t *sources;
@@ -36,7 +37,7 @@ static void clock_advance(s5l8900_t *m, uint32_t ticks) {
     s5l8900_tick(m, (uint32_t)((needed + m->tb_hz - 1) / m->tb_hz));
 }
 
-// An interactive machine can defer device refreshes during plain RAM
+// Both 4A102 boot and interactive execution can defer refreshes during plain RAM
 // execution. Always drain through the board clock before MMIO, WFI or a
 // slice exit. Stop exactly at the earliest device event.
 static void clock_drain(m68_instance *i) {
@@ -94,8 +95,6 @@ static bool clock_wait(m68_instance *i) {
 
 void m68_reset_clock(m68_machine *machine) {
     if (!machine) return;
-    if (machine->active->clock.active)
-        s5l8900_set_direct_ram_writes(&machine->active->board, false);
     machine->active->clock = (m68_clock){0};
 }
 
@@ -116,7 +115,7 @@ m68_clock_stats m68_sync_clock(m68_machine *machine, uint64_t host_ns, uint32_t 
     s5l_mtz1_t *z = &m->mtz1;
     if (z->held_n && !z->lift_pending && z->last_n &&
         z->last_contacts[0].phase == MTZ2_PHASE_TOUCHING &&
-        z->uptime_ms - z->frame_ms <= interactive_move_ms)
+        z->uptime_ms - z->frame_ms <= held_move_ms)
         z->tick_acc = 0;
     c->stats.idle_ns = 0;
     uint64_t elapsed = host_ns - c->host_ns;
@@ -127,7 +126,6 @@ m68_clock_stats m68_sync_clock(m68_machine *machine, uint64_t host_ns, uint32_t 
     if (!c->active || elapsed > 250000000 || observed > S5L8900_TB_HZ ||
         work > S5L8900_CPU_HZ) {
         if (c->active) ++c->stats.clamps;
-        else if (machine->cache_ram) s5l8900_set_direct_ram_writes(m, true);
         c->active = true;
         c->debt = 0;
         c->fraction = 0;
