@@ -4015,6 +4015,122 @@ final class CanopyTests: XCTestCase {
         XCTAssertEqual(Array(response.suffix(4)), [203, 0, 113, 10])
     }
 
+    private func dnsFrame(_ name: String, id: UInt8, type: UInt8 = 1) -> [UInt8] {
+        var q: [UInt8] = [0, id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+        for label in name.split(separator: ".") {
+            q.append(UInt8(label.utf8.count))
+            q += label.utf8
+        }
+        q += [0, 0, type, 0, 1]
+        return makeIPv4UDPFrame(sourcePort: 53000, destinationIP: LinkLocalVirtIONetworkBackend.dnsIPv4,
+                                destinationPort: 53, payload: q)
+    }
+
+    func testLinkLocalNetworkBackendSystemResolverPreservesGuestIPv4() throws {
+        // A numeric address exercises Darwin's A lookup and endpoint
+        // selection without depending on a public server or DNS service.
+        let backend = LinkLocalVirtIONetworkBackend(asynchronousDNS: true)
+        defer { backend.disconnect() }
+        backend.transmit(frame: dnsFrame("192.0.2.9", id: 42))
+        let reply = try XCTUnwrap(waitForReceiveFrame(from: backend))
+        XCTAssertEqual(readBE16(reply, at: 48), 1)
+        XCTAssertEqual(Array(reply.suffix(4)), [192, 0, 2, 9])
+    }
+
+    func testLinkLocalNetworkBackendDNSDeadlineDoesNotBlockAnotherNameOrReplyTwice() throws {
+        let factory = FakeOutboundNetworkFactory()
+        let blocked = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let returned = DispatchSemaphore(value: 0)
+        factory.resolve = { name in
+            if name == "slow.test" {
+                blocked.signal()
+                _ = resume.wait(timeout: .now() + 3)
+                returned.signal()
+            }
+            return [192, 0, 2, 1]
+        }
+        let backend = LinkLocalVirtIONetworkBackend(outboundNetworkFactory: factory, asynchronousDNS: true,
+                                                    dnsTimeout: .milliseconds(500))
+        defer { resume.signal(); backend.disconnect() }
+        backend.transmit(frame: dnsFrame("slow.test", id: 1))
+        XCTAssertEqual(blocked.wait(timeout: .now() + 1), .success)
+        XCTAssertTrue(backend.hasPendingAsynchronousTraffic)
+        backend.transmit(frame: dnsFrame("fast.test", id: 2))
+        let start = 14 + 20 + 8
+        let fast = try XCTUnwrap(waitForReceiveFrame(from: backend))
+        XCTAssertEqual(fast[start + 1], 2)
+        XCTAssertEqual(Array(fast.suffix(4)), [192, 0, 2, 1])
+        let failure = try XCTUnwrap(waitForReceiveFrame(from: backend))
+        XCTAssertEqual(failure[start + 1], 1)
+        XCTAssertEqual(failure[start + 3] & 15, 2)
+        XCTAssertEqual(readBE16(failure, at: start + 6), 0)
+        resume.signal()
+        XCTAssertEqual(returned.wait(timeout: .now() + 1), .success)
+        XCTAssertNil(waitForReceiveFrame(from: backend, timeout: 0.05))
+        XCTAssertFalse(backend.hasPendingAsynchronousTraffic)
+    }
+
+    func testLinkLocalNetworkBackendDNSBoundsAndDisconnect() throws {
+        let factory = FakeOutboundNetworkFactory()
+        let started = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let returned = DispatchSemaphore(value: 0)
+        factory.resolve = { _ in
+            started.signal()
+            _ = resume.wait(timeout: .now() + 3)
+            returned.signal()
+            return [192, 0, 2, 1]
+        }
+        let backend = LinkLocalVirtIONetworkBackend(outboundNetworkFactory: factory, asynchronousDNS: true)
+        defer { for _ in 0..<4 { resume.signal() } }
+        for id in 1...25 { backend.transmit(frame: dnsFrame("slow.test", id: UInt8(id))) }
+        for _ in 0..<4 { XCTAssertEqual(started.wait(timeout: .now() + 1), .success) }
+        XCTAssertEqual(started.wait(timeout: .now() + 0.05), .timedOut)
+        let busy = try XCTUnwrap(backend.receive())
+        XCTAssertEqual(busy[43], 25)
+        XCTAssertEqual(busy[45] & 15, 2)
+        backend.transmit(frame: dnsFrame("fast.test", id: 26, type: 28))
+        let noData = try XCTUnwrap(backend.receive())
+        XCTAssertEqual(noData[43], 26)
+        XCTAssertEqual(noData[45] & 15, 0)
+        XCTAssertEqual(readBE16(noData, at: 48), 0)
+        backend.disconnect()
+        for _ in 0..<4 { resume.signal() }
+        for _ in 0..<4 { XCTAssertEqual(returned.wait(timeout: .now() + 1), .success) }
+        XCTAssertNil(waitForReceiveFrame(from: backend, timeout: 0.05))
+        XCTAssertFalse(backend.hasPendingAsynchronousTraffic)
+    }
+
+    func testLinkLocalNetworkBackendRoutesOnlyRegisteredGatewayPort() throws {
+        let factory = FakeOutboundNetworkFactory()
+        let remote = FakeOutboundTCPConnection()
+        let local = FakeOutboundTCPConnection()
+        factory.tcpConnection = remote
+        let backend = LinkLocalVirtIONetworkBackend(
+            outboundNetworkFactory: factory, gatewayServices: [8140: { local }]
+        )
+        let gateway = LinkLocalVirtIONetworkBackend.hostIPv4
+        func open(_ ip: [UInt8], _ port: UInt16) throws {
+            backend.transmit(frame: makeIPv4TCPFrame(
+                sourcePort: 41000, destinationIP: ip, destinationPort: port,
+                sequence: 100, acknowledgment: 0, flags: 0x02, payload: []
+            ))
+            let reply = try XCTUnwrap(waitForReceiveFrame(from: backend))
+            XCTAssertEqual(tcpFlags(reply), 0x12)
+        }
+        try open(gateway, 8140)
+        XCTAssertNil(factory.lastTCPDestinationIP)
+        try open([203, 0, 113, 10], 8140)
+        XCTAssertEqual(factory.lastTCPDestinationIP, [203, 0, 113, 10])
+        factory.tcpConnection = FakeOutboundTCPConnection()
+        try open(gateway, 8141)
+        XCTAssertEqual(factory.lastTCPDestinationPort, 8141)
+        backend.disconnect()
+        XCTAssertEqual(local.cancelCount, 1)
+        XCTAssertEqual(remote.cancelCount, 1)
+    }
+
     func testLinkLocalNetworkBackendBridgesOutboundTCPConnections() throws {
         let factory = FakeOutboundNetworkFactory()
         let connection = FakeOutboundTCPConnection()
@@ -4066,6 +4182,69 @@ final class CanopyTests: XCTestCase {
         connection.fireClose()
         let fin = try XCTUnwrap(waitForReceiveFrame(from: backend))
         XCTAssertEqual(tcpFlags(fin) & 0x01, 0x01)
+    }
+
+    func testLinkLocalNetworkBackendResetsWaitingConnection() throws {
+        let factory = FakeOutboundNetworkFactory()
+        let socket = FakeOutboundTCPConnection()
+        let canceled = DispatchSemaphore(value: 0)
+        socket.didCancel = { canceled.signal() }
+        factory.tcpConnection = socket
+        let backend = LinkLocalVirtIONetworkBackend(outboundNetworkFactory: factory, tcpConnectTimeout: .milliseconds(150))
+        let address: [UInt8] = [192, 0, 2, 1]
+        backend.transmit(frame: makeIPv4TCPFrame(
+            sourcePort: 41000, destinationIP: address, destinationPort: 443,
+            sequence: 1, acknowledgment: 0, flags: 2, payload: []
+        ))
+        let syn = try XCTUnwrap(backend.receive())
+        backend.transmit(frame: makeIPv4TCPFrame(
+            sourcePort: 41000, destinationIP: address, destinationPort: 443,
+            sequence: 2, acknowledgment: readBE32(syn, at: 38) &+ 1, flags: 0x18, payload: [1, 2]
+        ))
+        XCTAssertEqual(tcpFlags(try XCTUnwrap(backend.receive())), 0x10)
+        let reset = try XCTUnwrap(waitForReceiveFrame(from: backend))
+        XCTAssertEqual(tcpFlags(reset), 0x14)
+        XCTAssertEqual(readBE32(reset, at: 42), 4)
+        XCTAssertEqual(backend.activeTCPConnectionCount, 0)
+        XCTAssertEqual(canceled.wait(timeout: .now() + 1), .success)
+        XCTAssertEqual(socket.cancelCount, 1)
+        socket.fireReady()
+        socket.fireClose()
+        XCTAssertNil(waitForReceiveFrame(from: backend, timeout: 0.05))
+        XCTAssertTrue(socket.sentPayloads.isEmpty)
+    }
+
+    func testLinkLocalNetworkBackendDuplicateSYNAndStaleSocketCallbacks() throws {
+        let factory = FakeOutboundNetworkFactory()
+        let first = FakeOutboundTCPConnection()
+        let second = FakeOutboundTCPConnection()
+        factory.tcpConnection = first
+        let backend = LinkLocalVirtIONetworkBackend(outboundNetworkFactory: factory, tcpConnectTimeout: .milliseconds(250))
+        defer { backend.disconnect() }
+        func syn(_ sequence: UInt32) throws -> [UInt8] {
+            backend.transmit(frame: makeIPv4TCPFrame(
+                sourcePort: 41000, destinationIP: [192, 0, 2, 1], destinationPort: 443,
+                sequence: sequence, acknowledgment: 0, flags: 2, payload: []
+            ))
+            return try XCTUnwrap(backend.receive())
+        }
+        let handshake = try syn(100)
+        XCTAssertEqual(try syn(100), handshake)
+        XCTAssertEqual(first.startCount, 1)
+        XCTAssertEqual(first.cancelCount, 0)
+        factory.tcpConnection = second
+        _ = try syn(200)
+        XCTAssertEqual(first.cancelCount, 1)
+        first.fireReady()
+        first.fireReceive([1])
+        first.fireClose()
+        first.onError?("late callback")
+        second.fireReady()
+        second.fireReceive([2])
+        XCTAssertEqual(tcpPayload(try XCTUnwrap(waitForReceiveFrame(from: backend))), [2])
+        XCTAssertNil(waitForReceiveFrame(from: backend, timeout: 0.35))
+        XCTAssertEqual(backend.activeTCPConnectionCount, 1)
+        XCTAssertEqual(second.cancelCount, 0)
     }
 
     func testLinkLocalNetworkBackendReleasesCanceledBrowserConnection() throws {
@@ -8670,6 +8849,7 @@ final class CanopyTests: XCTestCase {
     }
 
     private final class FakeOutboundTCPConnection: VirtIOOutboundTCPConnection {
+        var didCancel: (() -> Void)?
         var onReady: (() -> Void)?
         var onReceive: (([UInt8]) -> Void)?
         var onClose: (() -> Void)?
@@ -8689,6 +8869,7 @@ final class CanopyTests: XCTestCase {
 
         func cancel() {
             cancelCount += 1
+            didCancel?()
         }
 
         func fireReady() {
@@ -8705,6 +8886,7 @@ final class CanopyTests: XCTestCase {
     }
 
     private final class FakeOutboundNetworkFactory: VirtIOOutboundNetworkFactory {
+        var resolve: ((String) -> [UInt8]?)?
         var resolvedIPv4ByHost: [String: [UInt8]] = [:]
         var tcpConnection: FakeOutboundTCPConnection?
         var udpResponsePackets: [[UInt8]] = []
@@ -8721,7 +8903,8 @@ final class CanopyTests: XCTestCase {
         private(set) var lastICMPSequenceNumber: UInt16?
 
         func resolveIPv4Address(for hostname: String) -> [UInt8]? {
-            resolvedIPv4ByHost[hostname]
+            if let resolve { return resolve(hostname) }
+            return resolvedIPv4ByHost[hostname]
         }
 
         func makeTCPConnection(to hostIPv4: [UInt8], port: UInt16) -> VirtIOOutboundTCPConnection? {

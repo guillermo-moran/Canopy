@@ -7,6 +7,8 @@ import Darwin
 import Network
 #endif
 
+// The M68 host shares the packet backend without the ARM64 MMIO devices.
+#if !CANOPY_NETWORK_ONLY
 public enum VirtIODeviceKind: UInt32, Codable, Equatable {
     case network = 1
     case block = 2
@@ -92,6 +94,8 @@ public enum VirtIOInputRole: Sendable, Equatable {
     case touchscreen
     case keyboard
 }
+
+#endif
 
 public protocol VirtIONetworkBackend: AnyObject {
     var onFramesAvailable: (() -> Void)? { get set }
@@ -208,10 +212,12 @@ private final class DefaultVirtIOOutboundNetworkFactory: VirtIOOutboundNetworkFa
     private let lock = NSLock()
     private var closed = false
     private var datagrams: [ObjectIdentifier: NWConnection] = [:]
+    private var translatedHosts: [[UInt8]: (host: NWEndpoint.Host, expiry: DispatchTime)] = [:]
 
     func disconnect() {
         let pending = lock.withLock {
             closed = true
+            translatedHosts.removeAll()
             defer { datagrams.removeAll() }
             return Array(datagrams.values)
         }
@@ -219,8 +225,10 @@ private final class DefaultVirtIOOutboundNetworkFactory: VirtIOOutboundNetworkFa
     }
 
     func resolveIPv4Address(for hostname: String) -> [UInt8]? {
+        // The guest needs an actual A record even on a phone without an
+        // IPv4 interface. Darwin's default AI_ADDRCONFIG can hide it.
         var hints = addrinfo(
-            ai_flags: AI_DEFAULT,
+            ai_flags: AI_UNUSABLE,
             ai_family: AF_INET,
             ai_socktype: SOCK_STREAM,
             ai_protocol: IPPROTO_TCP,
@@ -243,20 +251,55 @@ private final class DefaultVirtIOOutboundNetworkFactory: VirtIOOutboundNetworkFa
             return nil
         }
         let address = sockaddr.sin_addr.s_addr.bigEndian
-        return [
+        let bytes = [
             UInt8((address >> 24) & 0xff),
             UInt8((address >> 16) & 0xff),
             UInt8((address >> 8) & 0xff),
             UInt8(address & 0xff)
         ]
+        // Ask the system for DNS64/NAT64 synthesis on this network, never
+        // assume a translation prefix. Keep the guest's real IPv4 address
+        // and use the translated endpoint only for the lifetime of its RR.
+        let translated = Self.translatedHost(for: bytes)
+        lock.withLock {
+            guard !closed else { return }
+            if let translated {
+                if translatedHosts.count >= 256 { translatedHosts.removeAll() }
+                translatedHosts[bytes] = (translated, .now() + .seconds(60))
+            } else {
+                translatedHosts.removeValue(forKey: bytes)
+            }
+        }
+        return bytes
+    }
+
+    private static func translatedHost(for bytes: [UInt8]) -> NWEndpoint.Host? {
+        let literal = bytes.map(String.init).joined(separator: ".")
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(literal, nil, &hints, &result) == 0, let result else { return nil }
+        defer { freeaddrinfo(result) }
+        guard result.pointee.ai_family == AF_INET6,
+              var address = result.pointee.ai_addr?.withMemoryRebound(to: sockaddr_in6.self, capacity: 1, {
+                  $0.pointee.sin6_addr
+              }), let host = IPv6Address(withUnsafeBytes(of: &address) { Data($0) }) else { return nil }
+        return .ipv6(host)
+    }
+
+    private func endpointHost(for bytes: [UInt8]) -> NWEndpoint.Host {
+        if let translated = lock.withLock({ translatedHosts[bytes] }), translated.expiry > .now() {
+            return translated.host
+        }
+        return NWEndpoint.Host(bytes.map(String.init).joined(separator: "."))
     }
 
     func makeTCPConnection(to hostIPv4: [UInt8], port: UInt16) -> VirtIOOutboundTCPConnection? {
         guard hostIPv4.count == 4 else {
             return nil
         }
-        let host = hostIPv4.map(String.init).joined(separator: ".")
-        let endpointHost = NWEndpoint.Host(host)
+        let endpointHost = endpointHost(for: hostIPv4)
         guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
             return nil
         }
@@ -269,12 +312,11 @@ private final class DefaultVirtIOOutboundNetworkFactory: VirtIOOutboundNetworkFa
             completion([])
             return
         }
-        let host = hostIPv4.map(String.init).joined(separator: ".")
         guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
             completion([])
             return
         }
-        let connection = NWConnection(host: NWEndpoint.Host(host), port: endpointPort, using: .udp)
+        let connection = NWConnection(host: endpointHost(for: hostIPv4), port: endpointPort, using: .udp)
         let id = ObjectIdentifier(connection)
         lock.withLock { datagrams[id] = connection }
         var didComplete = false
@@ -516,8 +558,14 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
     }
 
     private let outboundNetworkFactory: VirtIOOutboundNetworkFactory
+    // Explicit, per-backend services on the emulated gateway only.
+    // No socket is opened on the host for these ports.
+    private let gatewayServices: [UInt16: () -> VirtIOOutboundTCPConnection]
     private let offerDHCP: Bool
-    private let dnsQueue: DispatchQueue?
+    private let dnsQueue: OperationQueue?
+    private let dnsTimeout: DispatchTimeInterval
+    private let tcpConnectTimeout: DispatchTimeInterval
+    private var dnsRequests: [UUID: DispatchSourceTimer] = [:]
     private var disconnected = false
     // Producers hold stateLock before frameLock. The vCPU can poll and
     // drain completed packets without waiting for TCP processing or DNS.
@@ -548,17 +596,27 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
     public var hasPendingAsynchronousTraffic: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return !tcpConnections.isEmpty || pendingReceiveFrameCount > 0
+        return !tcpConnections.isEmpty || !dnsRequests.isEmpty || pendingReceiveFrameCount > 0
     }
 
     public init(
         httpFetch: ((String) -> LinkLocalHTTPResponse)? = nil,
         outboundNetworkFactory: VirtIOOutboundNetworkFactory? = nil,
         offerDHCP: Bool = false,
-        asynchronousDNS: Bool = false
+        asynchronousDNS: Bool = false,
+        gatewayServices: [UInt16: () -> VirtIOOutboundTCPConnection] = [:],
+        dnsTimeout: DispatchTimeInterval = .seconds(4),
+        tcpConnectTimeout: DispatchTimeInterval = .seconds(15)
     ) {
+        self.gatewayServices = gatewayServices
         self.offerDHCP = offerDHCP
-        self.dnsQueue = asynchronousDNS ? DispatchQueue(label: "pinecone.ethernet.dns", qos: .utility) : nil
+        self.dnsTimeout = dnsTimeout
+        self.tcpConnectTimeout = tcpConnectTimeout
+        let resolver = asynchronousDNS ? OperationQueue() : nil
+        resolver?.name = "pinecone.ethernet.dns"
+        resolver?.qualityOfService = .utility
+        resolver?.maxConcurrentOperationCount = 4
+        self.dnsQueue = resolver
         if let httpFetch {
             self.httpTransport = .synchronous(httpFetch)
         } else {
@@ -571,6 +629,8 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
     public func disconnect() {
         stateLock.lock()
         disconnected = true
+        dnsRequests.values.forEach { $0.cancel() }
+        dnsRequests.removeAll()
         let transports = tcpConnections.values.compactMap(\.transport)
         tcpConnections.removeAll()
         frameLock.withLock {
@@ -578,6 +638,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
             frameHead = 0
         }
         stateLock.unlock()
+        dnsQueue?.cancelAllOperations()
         for transport in transports { transport.cancel() }
         #if canImport(Network)
         (outboundNetworkFactory as? DefaultVirtIOOutboundNetworkFactory)?.disconnect()
@@ -726,6 +787,51 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         return reply
     }
 
+    // Called under stateLock. The guest gets exactly one answer even if a
+    // blocking host resolver returns long after the guest's deadline.
+    private func resolveDNS(_ frame: [UInt8], on queue: OperationQueue) -> [[UInt8]] {
+        var needsAddress = false
+        guard let fallback = Self.ipv4Response(to: frame, dnsResolver: { _ in
+            needsAddress = true
+            return nil
+        }) else { return [] }
+        // AAAA-only questions return NODATA immediately. Saturated workers
+        // return SERVFAIL for A queries instead of growing an unlimited queue.
+        guard needsAddress, queue.operationCount < 24 else { return [fallback] }
+        let id = UUID()
+        let deadline = DispatchTime.now() + dnsTimeout
+        let timer = DispatchSource.makeTimerSource(queue: callbackQueue)
+        dnsRequests[id] = timer
+        timer.setEventHandler { [weak self] in self?.finishDNS(id, reply: fallback) }
+        timer.schedule(deadline: deadline)
+        timer.activate()
+        queue.addOperation { [weak self, outboundNetworkFactory] in
+            guard self?.dnsIsPending(id) == true else { return }
+            let reply = Self.ipv4Response(to: frame, dnsResolver: {
+                guard DispatchTime.now() < deadline else { return nil }
+                return outboundNetworkFactory.resolveIPv4Address(for: $0)
+            })
+            self?.finishDNS(id, reply: DispatchTime.now() < deadline ? (reply ?? fallback) : fallback)
+        }
+        return []
+    }
+
+    private func dnsIsPending(_ id: UUID) -> Bool {
+        stateLock.withLock { dnsRequests[id] != nil }
+    }
+
+    private func finishDNS(_ id: UUID, reply: [UInt8]) {
+        stateLock.lock()
+        guard let timer = dnsRequests.removeValue(forKey: id) else {
+            stateLock.unlock()
+            return
+        }
+        timer.cancel()
+        enqueueFrames([reply])
+        stateLock.unlock()
+        signalFramesAvailableIfNeeded(1)
+    }
+
     private func ipv4ResponseFrames(to frame: [UInt8]) -> [[UInt8]] {
         guard frame.count >= 34 else {
             return []
@@ -754,20 +860,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
                     return Self.dhcpResponse(to: frame, udpStart: udpStart).map { [$0] } ?? []
                 }
                 if let dnsQueue, port == 53 {
-                    // getaddrinfo can block for seconds. Never hold the device
-                    // or backend lock while resolving a guest name.
-                    dnsQueue.async { [weak self] in
-                        guard let self, !self.stateLock.withLock({ self.disconnected }),
-                              let reply = Self.ipv4Response(to: frame, dnsResolver: {
-                                  self.outboundNetworkFactory.resolveIPv4Address(for: $0)
-                              }) else { return }
-                        self.stateLock.lock()
-                        guard !self.disconnected else { self.stateLock.unlock(); return }
-                        self.enqueueFrames([reply])
-                        self.stateLock.unlock()
-                        self.signalFramesAvailableIfNeeded(1)
-                    }
-                    return []
+                    return resolveDNS(frame, on: dnsQueue)
                 }
                 return Self.ipv4Response(to: frame, dnsResolver: { [outboundNetworkFactory] hostname in
                     outboundNetworkFactory.resolveIPv4Address(for: hostname)
@@ -1141,11 +1234,26 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
 
         if (flags & 0x02) != 0 {
             let serverSequence = Self.serverInitialSequence(for: key)
+            func synAck() -> [UInt8] {
+                tcpIPv4EthernetResponse(
+                    clientMAC: clientMAC, sourceIP: destinationIP, destinationIP: sourceIP,
+                    sourcePort: destinationPort, destinationPort: sourcePort,
+                    sequence: serverSequence, acknowledgment: sequence &+ 1,
+                    flags: 0x12, payload: []
+                )
+            }
+            if let previous = tcpConnections[key] {
+                if previous.initialSequence == sequence { return [synAck()] }
+                tcpConnections.removeValue(forKey: key)
+                previous.transport?.cancel()
+            }
+            let attempt = UUID()
             let transport: VirtIOOutboundTCPConnection?
             if isLocalHTTPProxy {
                 transport = nil
             } else {
-                transport = makeAndStartTCPTransport(flowKey: key, destinationIP: destinationIP, destinationPort: destinationPort)
+                transport = makeAndStartTCPTransport(flowKey: key, attempt: attempt,
+                                                     destinationIP: destinationIP, destinationPort: destinationPort)
                 guard transport != nil else {
                     return [
                         tcpIPv4EthernetResponse(
@@ -1163,6 +1271,8 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
                 }
             }
             let connection = TCPConnection(
+                attempt: attempt,
+                initialSequence: sequence,
                 clientMAC: clientMAC,
                 clientIP: sourceIP,
                 serverIP: destinationIP,
@@ -1177,23 +1287,10 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
                 hostClosed: false,
                 pendingClientPayloads: [],
                 transport: transport,
-                hostReady: isLocalHTTPProxy,
-                resetQueued: false
+                hostReady: isLocalHTTPProxy
             )
             tcpConnections[key] = connection
-            return [
-                tcpIPv4EthernetResponse(
-                    clientMAC: clientMAC,
-                    sourceIP: destinationIP,
-                    destinationIP: sourceIP,
-                    sourcePort: destinationPort,
-                    destinationPort: sourcePort,
-                    sequence: serverSequence,
-                    acknowledgment: sequence &+ 1,
-                    flags: 0x12,
-                    payload: []
-                )
-            ]
+            return [synAck()]
         }
 
         guard var connection = tcpConnections[key] else {
@@ -1239,7 +1336,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
                     if !connection.hostClosed,
                        !connection.fetchInFlight,
                        Self.httpRequestIsComplete(connection.requestBytes) {
-                        switch prepareHTTPResponse(for: connection.requestBytes, flowKey: key) {
+                        switch prepareHTTPResponse(for: connection.requestBytes, flowKey: key, attempt: connection.attempt) {
                         case let .ready(bytes):
                             connection.response.append(bytes)
                             connection.hostClosed = true
@@ -1345,39 +1442,48 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
 
     private func makeAndStartTCPTransport(
         flowKey: TCPFlowKey,
+        attempt: UUID,
         destinationIP: [UInt8],
         destinationPort: UInt16
     ) -> VirtIOOutboundTCPConnection? {
-        guard let transport = outboundNetworkFactory.makeTCPConnection(to: destinationIP, port: destinationPort) else {
+        let local = destinationIP == Self.hostIPv4 ? gatewayServices[destinationPort] : nil
+        guard let transport = local?() ?? outboundNetworkFactory.makeTCPConnection(to: destinationIP, port: destinationPort) else {
             return nil
         }
+        // An old socket can finish cancellation after a new connection
+        // reuses the same ports. Compare the attempt under stateLock.
         transport.onReady = { [weak self] in
-            self?.callbackQueue.async {
-                self?.markTCPTransportReady(flowKey: flowKey)
+            self?.callbackQueue.async { [weak self] in
+                self?.markTCPTransportReady(flowKey: flowKey, attempt: attempt)
             }
         }
         transport.onReceive = { [weak self] bytes in
-            self?.callbackQueue.async {
-                self?.receiveTCPTransport(bytes: bytes, flowKey: flowKey)
+            self?.callbackQueue.async { [weak self] in
+                self?.receiveTCPTransport(bytes: bytes, flowKey: flowKey, attempt: attempt)
             }
         }
         transport.onClose = { [weak self] in
-            self?.callbackQueue.async {
-                self?.closeTCPTransport(flowKey: flowKey)
+            self?.callbackQueue.async { [weak self] in
+                self?.closeTCPTransport(flowKey: flowKey, attempt: attempt)
             }
         }
         transport.onError = { [weak self] message in
-            self?.callbackQueue.async {
-                self?.failTCPTransport(flowKey: flowKey, reason: message)
+            self?.callbackQueue.async { [weak self] in
+                self?.failTCPTransport(flowKey: flowKey, attempt: attempt, reason: message)
             }
+        }
+        // NWConnection can stay in .waiting without ever reporting .failed.
+        // The guest already received a SYN-ACK, so resolve this with a reset.
+        callbackQueue.asyncAfter(deadline: .now() + tcpConnectTimeout) { [weak self] in
+            self?.failTCPTransport(flowKey: flowKey, attempt: attempt, reason: "connect timeout", connectingOnly: true)
         }
         transport.start()
         return transport
     }
 
-    private func markTCPTransportReady(flowKey: TCPFlowKey) {
+    private func markTCPTransportReady(flowKey: TCPFlowKey, attempt: UUID) {
         stateLock.lock()
-        guard var connection = tcpConnections[flowKey] else {
+        guard var connection = tcpConnections[flowKey], connection.attempt == attempt, !connection.hostClosed else {
             stateLock.unlock()
             return
         }
@@ -1393,12 +1499,12 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         }
     }
 
-    private func receiveTCPTransport(bytes: [UInt8], flowKey: TCPFlowKey) {
+    private func receiveTCPTransport(bytes: [UInt8], flowKey: TCPFlowKey, attempt: UUID) {
         guard !bytes.isEmpty else {
             return
         }
         stateLock.lock()
-        guard var connection = tcpConnections[flowKey], !connection.hostClosed else {
+        guard var connection = tcpConnections[flowKey], connection.attempt == attempt, !connection.hostClosed else {
             stateLock.unlock()
             return
         }
@@ -1410,9 +1516,9 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         signalFramesAvailableIfNeeded(frames.count)
     }
 
-    private func closeTCPTransport(flowKey: TCPFlowKey) {
+    private func closeTCPTransport(flowKey: TCPFlowKey, attempt: UUID) {
         stateLock.lock()
-        guard var connection = tcpConnections[flowKey] else {
+        guard var connection = tcpConnections[flowKey], connection.attempt == attempt else {
             stateLock.unlock()
             return
         }
@@ -1424,17 +1530,13 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         signalFramesAvailableIfNeeded(frames.count)
     }
 
-    private func failTCPTransport(flowKey: TCPFlowKey, reason: String) {
+    private func failTCPTransport(flowKey: TCPFlowKey, attempt: UUID, reason: String, connectingOnly: Bool = false) {
         stateLock.lock()
-        guard var connection = tcpConnections[flowKey] else {
+        guard let connection = tcpConnections[flowKey], connection.attempt == attempt,
+              !connection.hostClosed, !connectingOnly || !connection.hostReady else {
             stateLock.unlock()
             return
         }
-        guard !connection.resetQueued else {
-            stateLock.unlock()
-            return
-        }
-        connection.resetQueued = true
         let rst = tcpIPv4EthernetResponse(
             clientMAC: connection.clientMAC,
             sourceIP: connection.serverIP,
@@ -1453,6 +1555,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
             recentFrameSummaries.removeFirst(recentFrameSummaries.count - 12)
         }
         stateLock.unlock()
+        connection.transport?.cancel()
         signalFramesAvailableIfNeeded(1)
     }
 
@@ -1607,7 +1710,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         case pending(PendingHTTPFetch)
     }
 
-    private func prepareHTTPResponse(for requestBytes: [UInt8], flowKey: TCPFlowKey) -> HTTPResponsePreparation {
+    private func prepareHTTPResponse(for requestBytes: [UInt8], flowKey: TCPFlowKey, attempt: UUID) -> HTTPResponsePreparation {
         guard let request = String(bytes: requestBytes, encoding: .utf8),
               let requestLine = request.components(separatedBy: "\r\n").first else {
             return .ready(Self.encodedHTTPResponse(
@@ -1639,7 +1742,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
             let response = httpFetch(path)
             return .ready(Self.encodedProxyHTTPResponse(response, method: method))
         case .asynchronous:
-            return .pending(PendingHTTPFetch(flowKey: flowKey, method: method, path: path))
+            return .pending(PendingHTTPFetch(flowKey: flowKey, attempt: attempt, method: method, path: path))
         }
     }
 
@@ -1702,7 +1805,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
     private func finishHTTPFetch(_ fetch: PendingHTTPFetch, response: LinkLocalHTTPResponse) {
         let encodedResponse = Self.encodedProxyHTTPResponse(response, method: fetch.method)
         stateLock.lock()
-        guard var connection = tcpConnections[fetch.flowKey] else {
+        guard var connection = tcpConnections[fetch.flowKey], connection.attempt == fetch.attempt else {
             stateLock.unlock()
             return
         }
@@ -1901,6 +2004,8 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
     }
 
     private struct TCPConnection {
+        let attempt: UUID
+        let initialSequence: UInt32
         let clientMAC: [UInt8]
         let clientIP: [UInt8]
         let serverIP: [UInt8]
@@ -1918,11 +2023,11 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
         var pendingClientPayloads: [[UInt8]]
         var transport: VirtIOOutboundTCPConnection?
         var hostReady: Bool
-        var resetQueued: Bool
     }
 
     private struct PendingHTTPFetch {
         let flowKey: TCPFlowKey
+        let attempt: UUID
         let method: String
         let path: String
     }
@@ -1970,6 +2075,7 @@ public final class LinkLocalVirtIONetworkBackend: VirtIONetworkBackend {
     }
 }
 
+#if !CANOPY_NETWORK_ONLY
 public final class VirtualVirtIODevice: MMIODevice {
     public static let magicValue: UInt32 = 0x7472_6976
     public static let version: UInt32 = 2
@@ -3783,3 +3889,4 @@ private extension UInt64 {
         self = value
     }
 }
+#endif
