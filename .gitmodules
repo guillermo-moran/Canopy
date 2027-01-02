@@ -1,3 +1,6 @@
 [submodule "Dependencies/Pinecone64"]
 	path = Dependencies/Pinecone64
 	url = https://github.com/guillermo-moran/Pinecone64.git
+[submodule "Dependencies/Pinecone32"]
+	path = Dependencies/Pinecone32
+	url = https://github.com/guillermo-moran/Pinecone32.git

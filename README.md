@@ -1,10 +1,10 @@
 # Canopy
 
-Canopy is a Swift package for running full-system ARM64 virtual machines on macOS 13+ and iOS 17+. It provides guest memory, MMIO, interrupts, timers, multicore scheduling, Linux boot, storage, networking, input and graphics. [Pinecone64](https://github.com/guillermo-moran/Pinecone64) executes the instructions. The app supplies guest images, board configuration, user interfaces and host services.
+Canopy is a Swift package for running full-system ARM64 and M68 virtual machines on macOS 13+ and iOS 17+. It provides guest memory, MMIO, interrupts, timers, multicore scheduling, Linux boot, storage, networking, input and graphics. [Pinecone64](https://github.com/guillermo-moran/Pinecone64) executes ARM64 instructions. [Pinecone32](https://github.com/guillermo-moran/Pinecone32) executes ARM and Thumb instructions on the [M68 board](docs/m68-board.md). The app supplies guest images, board configuration, user interfaces and host services.
 
 ## Build and test
 
-Use Swift 5.9 or newer and the Apple SDKs. Clone recursively to pick up the pinned Pinecone64 sources.
+Use Swift 5.9 or newer and the Apple SDKs. Clone recursively to pick up both pinned interpreters.
 
 ```sh
 git clone --recurse-submodules https://github.com/guillermo-moran/Canopy.git
@@ -30,7 +30,11 @@ In Xcode add `Dependencies/Canopy` as a local package and link its **Canopy** li
 .product(name: "Canopy", package: "Canopy")
 ```
 
-Use the local checkout so SwiftPM can resolve the nested Pinecone64 path. After pulling changes, run `git submodule update --init --recursive` from the app repository. To change interpreter versions, update the Pinecone64 gitlink in Canopy, publish that Canopy commit, then update each app's Canopy gitlink.
+Use the local checkout so SwiftPM can resolve the nested interpreter paths. After pulling changes, run `git submodule update --init --recursive` from the app repository. To change interpreter versions, update the corresponding interpreter gitlink in Canopy, publish that Canopy commit, then update each app's Canopy gitlink.
+
+## M68 support
+
+Link **CanopyM68** for an M68-only host and **CanopyNetwork** for shared packet networking. The main **Canopy** library also exposes `MachineFactory.makeM68Machine()`. See the [M68 API, example and board notices](docs/m68-board.md).
 
 ## UART example
 

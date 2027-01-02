@@ -1,0 +1,4 @@
+module PineconeM68 {
+    header "M68.h"
+    export *
+}
